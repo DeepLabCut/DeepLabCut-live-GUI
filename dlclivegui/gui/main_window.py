@@ -448,8 +448,8 @@ class DLCLiveMainWindow(QMainWindow):
         self._web_stream = WebStreamController(
             self,
             self._settings_store,
-            frame_source=lambda: self._current_frame,
-            overlay_frame_source=lambda: self._shown_frame,
+            frame_source=lambda: self._live_frame(self._current_frame),
+            overlay_frame_source=lambda: self._live_frame(self._shown_frame),
             settings=self._config.web_stream,
             show_status=self.statusBar().showMessage,
         )
@@ -2325,6 +2325,9 @@ class DLCLiveMainWindow(QMainWindow):
         # Disable loading configurations when preview/recording is active
         if hasattr(self, "load_config_action"):
             self.load_config_action.setEnabled(allow_changes)
+
+    def _live_frame(self, frame: np.ndarray | None) -> np.ndarray | None:
+        return frame if self.multi_camera_controller.is_running() else None
 
     def _display_frame(self, frame: np.ndarray, *, force: bool = False) -> None:
         if frame is None:

@@ -1,6 +1,9 @@
 # tests/gui/main_window/test_web_stream.py
 from __future__ import annotations
 
+import urllib.error
+import urllib.request
+
 import numpy as np
 import pytest
 from PySide6.QtCore import QSettings, Qt
@@ -269,8 +272,37 @@ def test_close_event_stops_stream_without_blocking(window, monkeypatch):
     assert ctl.streamer is None
 
 
+def _set_capturing(monkeypatch, window, capturing: bool) -> None:
+    monkeypatch.setattr(window.multi_camera_controller, "is_running", lambda: capturing)
+
+
+@pytest.mark.gui
+class TestWebStreamLiveness:
+    @pytest.mark.parametrize("overlays", [False, True])
+    def test_no_frame_once_cameras_stop(self, window, ctl, monkeypatch, overlays):
+        """A frame left over after stop (e.g. a late queued display signal) is never served as live."""
+        ctl.action_overlays.setChecked(overlays)
+        window._current_frame, window._shown_frame = object(), object()
+        _set_capturing(monkeypatch, window, True)
+        assert ctl._frame() is not None
+        _set_capturing(monkeypatch, window, False)
+        assert ctl._frame() is None
+
+    def test_stopped_preview_serves_503(self, window, ctl, monkeypatch):
+        _set_capturing(monkeypatch, window, False)
+        window._current_frame = np.zeros((8, 8, 3), dtype=np.uint8)
+        ctl.action_enable.setChecked(True)
+        with pytest.raises(urllib.error.HTTPError) as exc:
+            urllib.request.urlopen(f"{ctl.streamer.url}frame.jpg", timeout=5)
+        assert exc.value.code == 503
+
+
 @pytest.mark.gui
 class TestWebStreamOverlays:
+    @pytest.fixture(autouse=True)
+    def _capturing(self, monkeypatch, window):
+        _set_capturing(monkeypatch, window, True)
+
     def test_raw_frames_by_default(self, window, ctl):
         assert not ctl.action_overlays.isChecked()
         window._current_frame, window._shown_frame = object(), object()

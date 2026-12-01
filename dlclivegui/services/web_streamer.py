@@ -75,7 +75,7 @@ class _StreamServer(ThreadingHTTPServer):
 _INDEX_HTML = """<!doctype html>
 <html><head><meta charset="utf-8"><title>DLC Live stream</title>
 <style>body{margin:0;background:#111;display:flex;justify-content:center;align-items:center;height:100vh}
-img{max-width:100%;max-height:100vh}</style></head>
+img{max-width:100%;max-height:100vh;color:#888;font:16px sans-serif}</style></head>
 <body><img id="v" alt="waiting for frames">
 <script>
 const v = document.getElementById("v");
@@ -83,7 +83,7 @@ const period = __PERIOD_MS__;
 function next() {
   const img = new Image();
   img.onload = () => { v.src = img.src; setTimeout(next, period); };
-  img.onerror = () => setTimeout(next, 1000);
+  img.onerror = () => { v.removeAttribute("src"); setTimeout(next, 1000); };  // no frame: never leave a frozen one up
   img.src = "/frame.jpg?t=" + Date.now();
 }
 next();
