@@ -135,6 +135,31 @@ def test_stop_returns_before_shutdown_completes(frame_box):
 
 
 @pytest.mark.unit
+def test_request_in_flight_at_stop_gets_no_frame(frame_box):
+    """A connection accepted before stop outlives the listener; it must not get a frame captured after stop."""
+    in_request, release = threading.Event(), threading.Event()
+
+    def blocking_source():
+        in_request.set()
+        release.wait()
+        return frame_box["frame"]
+
+    s = WebStreamer(blocking_source, host=LOOPBACK_HOST, port=0, fps=5.0, max_size=(640, 480), jpeg_quality=80)
+    s.start()
+    result: dict = {}
+    client = threading.Thread(target=lambda: result.update(r=_get(s.url + "frame.jpg")), daemon=True)
+    client.start()
+    try:
+        assert in_request.wait(_FAILURE_CAP)
+        s.stop(wait=True)  # listener closed; the accepted connection is still being handled
+    finally:
+        release.set()
+    client.join(timeout=_FAILURE_CAP)
+    status, body, _ = result["r"]
+    assert (status, body) == (503, b"stream stopped")
+
+
+@pytest.mark.unit
 def test_shutdown_frees_port(frame_box):
     s = _make(frame_box, port=0)
     s.start()

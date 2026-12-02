@@ -70,6 +70,7 @@ class _StreamServer(ThreadingHTTPServer):
 
     allow_reuse_address = sys.platform != "win32"
     daemon_threads = True
+    stopped = False
 
 
 _INDEX_HTML = """<!doctype html>
@@ -168,6 +169,7 @@ class WebStreamer:
         self._thread = None
         if server is None:
             return None
+        server.stopped = True
 
         def _shutdown() -> None:
             try:
@@ -228,7 +230,9 @@ class WebStreamer:
                         except Exception:
                             logger.exception("Web stream frame encoding failed")
                             jpeg = None
-                        if jpeg is None:
+                        if self.server.stopped:
+                            self._send(503, "text/plain", b"stream stopped")
+                        elif jpeg is None:
                             self._send(503, "text/plain", b"no frame")
                         else:
                             self._send(200, "image/jpeg", jpeg)
