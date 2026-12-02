@@ -1760,6 +1760,8 @@ class DLCLiveMainWindow(QMainWindow):
 
         Called at GUI_MAX_DISPLAY_FPS, not at camera capture FPS for performance reasons.
         """
+        if not self.multi_camera_controller.is_running():
+            return  # queued before stop, delivered after: would redraw a frozen frame
         self._multi_camera_frames = frame_data.frames
         self._multi_camera_display_ids = frame_data.display_ids or {}
         self._display_dirty = True
