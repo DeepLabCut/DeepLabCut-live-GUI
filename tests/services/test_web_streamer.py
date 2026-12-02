@@ -26,9 +26,9 @@ def _make(frame_box, *, port: int = 0, host: str = LOOPBACK_HOST, **overrides) -
     return WebStreamer(lambda: frame_box["frame"], host=host, port=port, **params)
 
 
-def _get(url: str) -> tuple[int, bytes, str]:
+def _get(url: str, headers: dict[str, str] | None = None) -> tuple[int, bytes, str]:
     try:
-        with urllib.request.urlopen(url, timeout=5) as resp:
+        with urllib.request.urlopen(urllib.request.Request(url, headers=headers or {}), timeout=5) as resp:
             return resp.status, resp.read(), resp.headers.get("Content-Type", "")
     except urllib.error.HTTPError as exc:
         return exc.code, exc.read(), exc.headers.get("Content-Type", "")
@@ -283,3 +283,34 @@ def test_lan_ip_is_none_without_route(monkeypatch):
 def test_lan_ip_is_never_loopback():
     ip = ws.lan_ip()  # environment-dependent value, invariant only
     assert ip is None or not ip.startswith("127.")
+
+
+@pytest.mark.unit
+def test_unrecognized_host_is_refused(streamer):
+    assert _get(streamer.url + "frame.jpg", headers={"Host": f"attacker.example:{streamer.port}"})[0] == 403
+    assert _get(streamer.url + "frame.jpg", headers={"Host": f"localhost:{streamer.port}"})[0] == 200
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("header", "allowed"),
+    [
+        (None, True),
+        ("LOCALHOST:9999", True),  # any port: tunnels
+        ("192.168.1.20:8080", True),
+        ("[::1]:8080", True),
+        ("labpc:8080", True),
+        ("attacker.example:8080", False),
+        ("[::1", False),
+    ],
+)
+def test_host_allowed(header, allowed):
+    assert ws.host_allowed(header, frozenset({"localhost", "labpc"})) is allowed
+
+
+@pytest.mark.unit
+def test_host_names_add_machine_names_only_on_network(monkeypatch):
+    monkeypatch.setattr(ws.socket, "gethostname", lambda: "LabPC")
+    monkeypatch.setattr(ws.socket, "getfqdn", lambda: "LabPC.lab.example.org.")
+    assert ws.host_names(LOOPBACK_HOST) == {"localhost"}
+    assert ws.host_names(NETWORK_HOST) == {"localhost", "labpc", "labpc.local", "labpc.lab.example.org"}

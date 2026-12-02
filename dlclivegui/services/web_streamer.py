@@ -6,6 +6,7 @@ encoding is capped at ``fps`` regardless of client count.
 
 from __future__ import annotations
 
+import ipaddress
 import logging
 import socket
 import sys
@@ -13,6 +14,7 @@ import threading
 import time
 from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlsplit
 
 import cv2
 import numpy as np
@@ -44,6 +46,35 @@ def lan_ip() -> str | None:
     except OSError:
         return None
     return None if ip.startswith("127.") or ip in _WILDCARD_HOSTS else ip
+
+
+def host_names(bind_host: str) -> frozenset[str]:
+    """Names ``host_allowed`` accepts: ``localhost``, plus this machine's names when bound to all interfaces."""
+    names = {"localhost"}
+    if bind_host in _WILDCARD_HOSTS:
+        hostname = socket.gethostname()
+        names |= {hostname, f"{hostname}.local", socket.getfqdn()}
+    return frozenset(n.lower().rstrip(".") for n in names if n)
+
+
+def host_allowed(header: str | None, names: frozenset[str]) -> bool:
+    """DNS-rebinding guard: accept an IP literal or one of ``names``.
+
+    Port unchecked (tunnels change it); a missing header passes (browsers always send one).
+    """
+    if header is None:
+        return True
+    try:
+        name = urlsplit(f"//{header.strip()}").hostname
+    except ValueError:
+        return False
+    if not name:
+        return False
+    try:
+        ipaddress.ip_address(name)
+        return True
+    except ValueError:
+        return name.rstrip(".") in names
 
 
 def local_url(host: str, port: int) -> str:
@@ -149,7 +180,7 @@ class WebStreamer:
         """Bind and serve in a daemon thread. Raises ``OSError`` if the port is unavailable."""
         if self._server is not None:
             return
-        server = _StreamServer((self._host, self._port), self._make_handler())
+        server = _StreamServer((self._host, self._port), self._make_handler(host_names(self._host)))
         self._server = server
         self._thread = threading.Thread(
             target=server.serve_forever, kwargs={"poll_interval": _POLL_INTERVAL}, name="WebStreamer", daemon=True
@@ -213,7 +244,7 @@ class WebStreamer:
         ok, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, self._jpeg_quality])
         return buf.tobytes() if ok else None
 
-    def _make_handler(self) -> type[BaseHTTPRequestHandler]:
+    def _make_handler(self, allowed_names: frozenset[str]) -> type[BaseHTTPRequestHandler]:
         streamer = self
 
         class _Handler(BaseHTTPRequestHandler):
@@ -222,7 +253,9 @@ class WebStreamer:
             def do_GET(self) -> None:  # noqa: N802 - http.server API
                 path = self.path.split("?", 1)[0]
                 try:
-                    if path == "/":
+                    if not host_allowed(self.headers.get("Host"), allowed_names):
+                        self._send(403, "text/plain", b"unrecognized host")
+                    elif path == "/":
                         self._send(200, "text/html; charset=utf-8", streamer._index)
                     elif path == "/frame.jpg":
                         try:
