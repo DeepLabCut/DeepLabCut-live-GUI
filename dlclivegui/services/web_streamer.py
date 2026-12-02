@@ -207,12 +207,12 @@ class WebStreamer:
                 server.shutdown()
             finally:
                 server.server_close()
+                with self._cache_lock:  # held during encoding: never taken on the caller's (GUI) thread
+                    self._cached_src = None
+                    self._cached_jpeg = None
 
         shutdown_thread = threading.Thread(target=_shutdown, name="WebStreamerShutdown", daemon=True)
         shutdown_thread.start()
-        with self._cache_lock:
-            self._cached_src = None
-            self._cached_jpeg = None
         if wait:
             shutdown_thread.join(timeout=SHUTDOWN_TIMEOUT)
         return shutdown_thread

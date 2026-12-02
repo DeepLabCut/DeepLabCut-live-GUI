@@ -165,12 +165,13 @@ def test_stop_does_not_wait_for_encoding(frame_box):
     s = _make(frame_box, port=0)
     s.start()
     assert s.latest_jpeg() is not None
-    s._cache_lock.acquire()  # stands in for an encode in progress
-    try:
-        t = s.stop()  # would deadlock here if stop() took the lock itself
-        assert not s.is_running()
-    finally:
-        s._cache_lock.release()
+    result: dict = {}
+    caller = threading.Thread(target=lambda: result.update(t=s.stop()), daemon=True)
+    with s._cache_lock:  # stands in for an encode in progress
+        caller.start()
+        caller.join(timeout=5.0)
+        assert not caller.is_alive(), "stop() blocked on the cache lock"
+    t = result["t"]
     t.join(timeout=_FAILURE_CAP)
     assert not t.is_alive()
     assert s._cached_jpeg is None  # cache still cleared, on the shutdown thread
