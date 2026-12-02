@@ -160,6 +160,23 @@ def test_request_in_flight_at_stop_gets_no_frame(frame_box):
 
 
 @pytest.mark.unit
+def test_stop_does_not_wait_for_encoding(frame_box):
+    """``stop()`` runs on the GUI thread; an encode in progress (holding the cache lock) must not block it."""
+    s = _make(frame_box, port=0)
+    s.start()
+    assert s.latest_jpeg() is not None
+    s._cache_lock.acquire()  # stands in for an encode in progress
+    try:
+        t = s.stop()  # would deadlock here if stop() took the lock itself
+        assert not s.is_running()
+    finally:
+        s._cache_lock.release()
+    t.join(timeout=_FAILURE_CAP)
+    assert not t.is_alive()
+    assert s._cached_jpeg is None  # cache still cleared, on the shutdown thread
+
+
+@pytest.mark.unit
 def test_shutdown_frees_port(frame_box):
     s = _make(frame_box, port=0)
     s.start()
