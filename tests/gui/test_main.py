@@ -243,3 +243,20 @@ def test_processor_controls_reenabled_after_inference_stops(
     assert window.refresh_processors_button.isEnabled()
     assert window.processor_combo.isEnabled()
     assert window.use_custom_proc_checkbox.isEnabled()
+
+
+@pytest.mark.gui
+def test_display_frame_delivered_after_stop_is_dropped(window, multi_camera_controller, monkeypatch):
+    camera_id = "fake:index:0"
+    frame_data = MultiFrameData(
+        frames={camera_id: np.full((120, 160, 3), 127, dtype=np.uint8)},
+        timestamps={camera_id: 123.0},
+        source_camera_id=camera_id,
+    )
+    monkeypatch.setattr(multi_camera_controller, "is_running", lambda: False)
+
+    window._on_multi_frame_display_ready(frame_data)
+    window._update_display_from_pending()
+
+    assert not window._multi_camera_frames
+    assert window._current_frame is None
