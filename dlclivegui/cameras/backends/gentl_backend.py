@@ -106,6 +106,11 @@ class GenTLCameraBackend(CameraBackend):
     _POLL_INTERVAL_MAX_S: ClassVar[float] = 0.002
     _POLL_INTERVAL_FALLBACK_S: ClassVar[float] = 0.001
 
+    # Every GenTL node read holds the GIL; if exposure/gain could not be read at open(), retry
+    # them a few times from read() instead of re-reading all telemetry on every frame.
+    _EXPOSURE_GAIN_RETRIES: ClassVar[int] = 5
+    _EXPOSURE_GAIN_RETRY_INTERVAL_S: ClassVar[float] = 1.0
+
     # Stop asking for camera timestamps after this many frames without one.
     _TIMESTAMP_MISSING_LIMIT: ClassVar[int] = 10
 
@@ -176,6 +181,10 @@ class GenTLCameraBackend(CameraBackend):
         self._ts_frequency_hz: float | None = None
         self._ts_missing_count: int = 0
         self._ts_unavailable: bool = False
+
+        # Bounded exposure/gain readback from read() when open() could not read them.
+        self._exposure_gain_retries_left: int = self._EXPOSURE_GAIN_RETRIES
+        self._next_exposure_gain_retry: float = 0.0
 
         self._requested_resolution: tuple[int, int] | None = self._get_requested_resolution_or_none()
 
@@ -722,11 +731,7 @@ class GenTLCameraBackend(CameraBackend):
             self._actual_width = int(w)
             self._actual_height = int(h)
 
-        if self._actual_exposure is None or self._actual_gain is None:
-            try:
-                self._read_telemetry(self._acquirer.remote_device.node_map)
-            except Exception:
-                pass
+        self._maybe_retry_exposure_gain()
         if self._actual_output_format is None:
             self._actual_output_format = self._output_format_for_frame(frame)
             try:
@@ -1465,6 +1470,8 @@ class GenTLCameraBackend(CameraBackend):
         self._ts_frequency_hz = None
         self._ts_missing_count = 0
         self._ts_unavailable = False
+        self._exposure_gain_retries_left = self._EXPOSURE_GAIN_RETRIES
+        self._next_exposure_gain_retry = 0.0
 
     def _make_timestamp_metadata(self, buffer) -> FrameTimestampMetadata | None:
         """Camera timestamp of a fetched buffer (not delayed by polling), or None if unavailable.
@@ -1970,6 +1977,36 @@ class GenTLCameraBackend(CameraBackend):
 
         LOG.warning("Could not set frame rate to %s FPS", target)
 
+    def _read_exposure_gain(self, node_map) -> None:
+        exposure = self._node_float(node_map, "ExposureTime", "ExposureTimeAbs", "Exposure", allow_zero=True)
+        if exposure is not None:
+            self._actual_exposure = exposure
+
+        gain = self._node_float(node_map, "Gain", "GainRaw", allow_zero=True)
+        if gain is not None:
+            self._actual_gain = gain
+
+    def _maybe_retry_exposure_gain(self) -> None:
+        """Retry exposure/gain readback from read() a bounded number of times, rate-limited."""
+        if self._actual_exposure is not None and self._actual_gain is not None:
+            return
+        if self._exposure_gain_retries_left <= 0:
+            return
+        now = time.perf_counter()
+        if now < self._next_exposure_gain_retry:
+            return
+        self._exposure_gain_retries_left -= 1
+        self._next_exposure_gain_retry = now + self._EXPOSURE_GAIN_RETRY_INTERVAL_S
+        try:
+            self._read_exposure_gain(self._acquirer.remote_device.node_map)
+            ns = self._ensure_settings_ns()
+            if self._actual_exposure is not None:
+                ns["actual_exposure"] = float(self._actual_exposure)
+            if self._actual_gain is not None:
+                ns["actual_gain"] = float(self._actual_gain)
+        except Exception:
+            pass
+
     def _read_telemetry(self, node_map) -> None:
         try:
             self._actual_width = int(node_map.Width.value)
@@ -1998,24 +2035,7 @@ class GenTLCameraBackend(CameraBackend):
         elif requested_fps is not None:
             self._actual_fps = requested_fps
 
-        exposure = self._node_float(
-            node_map,
-            "ExposureTime",
-            "ExposureTimeAbs",
-            "Exposure",
-            allow_zero=True,
-        )
-        if exposure is not None:
-            self._actual_exposure = exposure
-
-        gain = self._node_float(
-            node_map,
-            "Gain",
-            "GainRaw",
-            allow_zero=True,
-        )
-        if gain is not None:
-            self._actual_gain = gain
+        self._read_exposure_gain(node_map)
 
         # Persist useful telemetry into properties["gentl"] for GUI/debugging.
         try:
