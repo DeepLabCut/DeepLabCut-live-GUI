@@ -279,6 +279,8 @@ def test_trigger_timeout_is_capped_for_hardware_trigger_fetch_polling(
             "timeout": 7.5,
         },
     )
+    # Blocking fetch() path, so the per-call timeout is observable.
+    settings.properties["gentl"]["fetch_poll_interval_ms"] = 0
     be = gb.GenTLCameraBackend(settings)
 
     try:
