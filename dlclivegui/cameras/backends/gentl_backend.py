@@ -13,6 +13,7 @@ import cv2
 import numpy as np
 
 from ...config import DEBUG_TRIGGER_LOGS, CameraTriggerSettings
+from ...utils.timestamps import FrameTimestampMetadata
 from ..base import CameraBackend, CapturedFrame, SupportLevel, register_backend
 from ..factory import DetectedCamera
 from .utils import gentl_discovery as cti_finder
@@ -93,7 +94,8 @@ class GenTLCameraBackend(CameraBackend):
     # undocumented Harvesters behaviour, all isolated in utils/harvesters_compat.py and verified
     # by tests/compat/test_harvesters_compat.py.
     # Cost: a frame is picked up up to one poll interval after it arrives (half on average), so
-    # software_timestamp carries that delay and jitter.
+    # software_timestamp carries that delay and jitter. The camera timestamp in
+    # timestamp_metadata does not.
     # Use 0 / "off" if exact software timestamps matter more than
     # throughput of the other threads.
     # Poll interval, set per camera in properties["gentl"]["fetch_poll_interval_ms"]:
@@ -103,6 +105,9 @@ class GenTLCameraBackend(CameraBackend):
     _POLL_INTERVAL_MIN_S: ClassVar[float] = 0.0005
     _POLL_INTERVAL_MAX_S: ClassVar[float] = 0.002
     _POLL_INTERVAL_FALLBACK_S: ClassVar[float] = 0.001
+
+    # Stop asking for camera timestamps after this many frames without one.
+    _TIMESTAMP_MISSING_LIMIT: ClassVar[int] = 10
 
     def __init__(self, settings):
         super().__init__(settings)
@@ -166,6 +171,11 @@ class GenTLCameraBackend(CameraBackend):
         )
         self._fetch_polling_active: bool = False
         self._poller = None  # harvesters_compat.OneShotPoller / TryFetchPoller while polling
+
+        # Camera (buffer) timestamps; frequency cached after the first frame.
+        self._ts_frequency_hz: float | None = None
+        self._ts_missing_count: int = 0
+        self._ts_unavailable: bool = False
 
         self._requested_resolution: tuple[int, int] | None = self._get_requested_resolution_or_none()
 
@@ -238,6 +248,7 @@ class GenTLCameraBackend(CameraBackend):
             "stable_identity": SupportLevel.SUPPORTED,
             "hardware_trigger": SupportLevel.BEST_EFFORT,
             "preserve_mono": SupportLevel.SUPPORTED,
+            "hardware_frame_timestamps": SupportLevel.BEST_EFFORT,
         }
 
     def _debug_trigger_nodes(self, node_map, *, context: str = "") -> None:
@@ -681,6 +692,10 @@ class GenTLCameraBackend(CameraBackend):
 
         try:
             with self._fetch_buffer() as buffer:
+                # Stamp on arrival, before conversion. With polling, this is still up to one poll
+                # interval after the frame became available; the camera timestamp below is not.
+                timestamp = time.time()
+                timestamp_metadata = self._make_timestamp_metadata(buffer)
                 component = buffer.payload.components[0]
                 channels = 3 if self._pixel_format in {"RGB8", "BGR8"} else 1
                 array = np.asarray(component.data)
@@ -701,7 +716,6 @@ class GenTLCameraBackend(CameraBackend):
             raise TimeoutError(str(exc) + " (GenTL timeout)") from exc
 
         frame = self._convert_frame(frame)
-        timestamp = time.time()
 
         if self._actual_width is None or self._actual_height is None:
             h, w = frame.shape[:2]
@@ -738,7 +752,7 @@ class GenTLCameraBackend(CameraBackend):
         return CapturedFrame(
             frame=frame,
             software_timestamp=timestamp,
-            timestamp_metadata=None,
+            timestamp_metadata=timestamp_metadata,
         )
 
     def stop(self) -> None:
@@ -1448,6 +1462,50 @@ class GenTLCameraBackend(CameraBackend):
     def _reset_per_stream_state(self) -> None:
         self._fetch_polling_active = False
         self._poller = None
+        self._ts_frequency_hz = None
+        self._ts_missing_count = 0
+        self._ts_unavailable = False
+
+    def _make_timestamp_metadata(self, buffer) -> FrameTimestampMetadata | None:
+        """Camera timestamp of a fetched buffer (not delayed by polling), or None if unavailable.
+
+        Harvesters' Buffer.timestamp is in ns when the producer supports it, else in producer
+        ticks; Buffer.timestamp_frequency gives the matching tick rate (cached per stream).
+        """
+        if self._ts_unavailable:
+            return None
+        try:
+            ticks = int(buffer.timestamp)
+        except Exception:
+            ticks = 0
+        if ticks <= 0:
+            self._ts_missing_count += 1
+            if self._ts_missing_count >= self._TIMESTAMP_MISSING_LIMIT:
+                self._ts_unavailable = True
+                LOG.debug("GenTL producer provides no buffer timestamps; camera timestamps disabled.")
+            return None
+
+        if self._ts_frequency_hz is None:
+            try:
+                freq = float(buffer.timestamp_frequency)
+            except Exception:
+                freq = 0.0
+            self._ts_frequency_hz = freq if freq > 0 else 0.0
+
+        freq = self._ts_frequency_hz or None
+        seconds = ticks / freq if freq else None
+        return FrameTimestampMetadata(
+            source="harvesters.Buffer.timestamp",
+            backend="gentl",
+            default_reported="seconds" if seconds is not None else "raw_value",
+            seconds=seconds,
+            raw_value=ticks,
+            raw_unit="ticks",
+            tick_frequency_hz=freq,
+            timebase="GenTL device timestamp counter",
+            kind="camera_clock",
+            extra={"fetch_polling": self._fetch_polling_active},
+        )
 
     def _fetch_buffer(self):
         """Return a Harvesters buffer (context manager) or raise a fetch timeout."""

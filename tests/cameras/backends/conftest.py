@@ -1008,6 +1008,12 @@ class FakeImageAcquirer:
         self.never_deliver = False  # try_fetch always returns None
         self._empty_polls_left = 0
 
+        # Buffer timestamps (Harvesters Buffer.timestamp / .timestamp_frequency); off by default
+        self.buffer_timestamps = False
+        self.timestamp_frequency = 1_000_000_000
+        self.timestamp_step = 33_333_333  # ticks per frame
+        self._next_timestamp = 1_000_000_000
+
         # Prepare one default frame
         self._enqueue_default_frame()
 
@@ -1083,7 +1089,12 @@ class FakeImageAcquirer:
             )
             payload = _FakePayload(comp)
 
-        return _FakeFetchedBufferCtx(payload)
+        ctx = _FakeFetchedBufferCtx(payload)
+        if self.buffer_timestamps:
+            ctx.timestamp = self._next_timestamp
+            ctx.timestamp_frequency = self.timestamp_frequency
+            self._next_timestamp += self.timestamp_step
+        return ctx
 
 
 class FakeHarvester:
