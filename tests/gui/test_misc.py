@@ -5,7 +5,7 @@ import importlib
 from unittest.mock import MagicMock
 
 import pytest
-from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
+from PySide6.QtCore import QEvent, QObject, QPoint, QPointF, Qt
 from PySide6.QtGui import QGuiApplication, QMouseEvent
 
 from dlclivegui.gui.misc.drag_spinbox import ScrubDoubleSpinBox, ScrubSpinBox
@@ -396,3 +396,47 @@ def test_double_spinbox_coerce_step_avoids_zero(dspin):
     # If step becomes ~0, _scrub_coerce_step should revert to singleStep.
     assert dspin._scrub_coerce_step(0.0) == pytest.approx(0.5)
     assert dspin._scrub_coerce_step(1e-13) == pytest.approx(0.5)  # < 1e-12 threshold
+
+
+# ------------------------------
+#  Scrollable panel with fixed footer
+# ------------------------------
+
+
+class _LayoutRequestCounter(QObject):
+    def __init__(self):
+        super().__init__()
+        self.count = 0
+
+    def eventFilter(self, _obj, event):
+        if event.type() == QEvent.Type.LayoutRequest:
+            self.count += 1
+        return False
+
+
+def test_scrollable_panel_settles_and_still_tracks_content_width(qtbot):
+    """Once shown, the scroll area stops re-laying itself out, but still follows content changes."""
+    from PySide6.QtWidgets import QLabel, QVBoxLayout, QWidget
+
+    from dlclivegui.gui.misc.layouts import _VerticalOnlyScrollArea, make_scrollable_with_fixed_footer
+
+    content = QWidget()
+    content_layout = QVBoxLayout(content)
+    content_layout.addWidget(QLabel("controls"))
+    wrapper = make_scrollable_with_fixed_footer(content, QLabel("footer"))
+    qtbot.addWidget(wrapper)
+    wrapper.show()
+    qtbot.waitExposed(wrapper)
+    qtbot.wait(100)
+
+    scroll = wrapper.findChild(_VerticalOnlyScrollArea)
+    counter = _LayoutRequestCounter()
+    # updateGeometry() on the content widget posts its LayoutRequest to the viewport.
+    scroll.viewport().installEventFilter(counter)
+    qtbot.wait(200)
+    assert counter.count == 0
+
+    narrow_minimum = scroll.minimumWidth()
+    content_layout.addWidget(QLabel("x" * 200))
+    qtbot.waitUntil(lambda: scroll.minimumWidth() > narrow_minimum, timeout=1000)
+    assert scroll.minimumWidth() >= content.sizeHint().width()
