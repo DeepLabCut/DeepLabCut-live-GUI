@@ -189,7 +189,28 @@ class CameraBackend(ABC):
 
     @abstractmethod
     def read(self) -> CapturedFrame:
-        """Read a frame and return the image with a timestamp."""
+        """Read a frame and return the image with a timestamp.
+
+        Every call must return a new image array, and the backend should not write to that
+        array again. Once read() returns, consider the array as belonging to the caller, not the backend.
+        Consumers can then keep the array without copying and may still be reading it from another thread
+        after later read() calls.
+
+        Do not fill the same array on every call. The next read() overwrites the previous
+        frame while the inference thread may still be using it:
+
+            ok = self._capture.read(self._frame)  # OpenCV writes into self._frame in place
+            return CapturedFrame(self._frame, time.time())
+
+        Do not return an array that points into the camera SDK's own memory.
+        Copy the pixels out while you still hold the buffer, as the
+        GenTL backend does:
+
+            with acquirer.fetch() as buffer:
+                component = buffer.payload.components[0]
+                frame = np.asarray(component.data).reshape(component.height, component.width).copy()
+            return CapturedFrame(frame, time.time())
+        """
         raise NotImplementedError
 
     @abstractmethod

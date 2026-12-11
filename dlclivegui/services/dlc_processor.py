@@ -292,6 +292,13 @@ class DLCLiveProcessor(QObject):
         self._initialized = False
 
     def enqueue_frame(self, frame: np.ndarray, timestamp: float) -> None:
+        """Queue a frame for inference; never block the caller.
+
+        The frame is queued by reference, not copied. This is safe because a backend should not
+        write to an array again once read() has returned it (see CameraBackend.read()).
+        The worker takes its own copy in _prepare_input_frame, off the GUI thread.
+        Frames replaced in the queue before the worker attends to them are not copied.
+        """
         # Keep lifecycle lock held only for quick state checks and snapshots.
         with self._lifecycle_lock:
             if (
@@ -303,14 +310,12 @@ class DLCLiveProcessor(QObject):
             q = self._queue
             should_start = t is None or not t.is_alive()
 
-        with self._enqueue_timing.measure("DLC.enqueue.copy_frame"):
-            frame_c = frame.copy()
         enq_time = time.perf_counter()
 
         if should_start:
             # Re-acquire the lifecycle lock to safely (re)start the worker if needed.
             with self._lifecycle_lock:
-                # Re-check state in case it changed while we were copying the frame.
+                # Re-check state in case it changed since the snapshot.
                 if (
                     self._state in (WorkerState.STOPPING, WorkerState.FAULTED, WorkerState.STARTING)
                     or self._stop_event.is_set()
@@ -322,13 +327,13 @@ class DLCLiveProcessor(QObject):
                         logger.debug(
                             "Starting DLC worker from first frame: "
                             "shape=%s dtype=%s contiguous=%s strides=%s timestamp=%.6f",
-                            frame_c.shape,
-                            frame_c.dtype,
-                            frame_c.flags["C_CONTIGUOUS"],
-                            frame_c.strides,
+                            frame.shape,
+                            frame.dtype,
+                            frame.flags["C_CONTIGUOUS"],
+                            frame.strides,
                             timestamp,
                         )
-                    self._start_worker_locked(frame_c, timestamp)
+                    self._start_worker_locked(frame, timestamp)
 
                     self._enqueue_timing.note_frame()
                     self._enqueue_timing.maybe_log()
@@ -339,7 +344,7 @@ class DLCLiveProcessor(QObject):
         if q is None:
             return
 
-        item = (frame_c, timestamp, enq_time)
+        item = (frame, timestamp, enq_time)
 
         while True:
             try:
@@ -614,8 +619,14 @@ class DLCLiveProcessor(QObject):
 
     @staticmethod
     def _prepare_input_frame(frame: np.ndarray) -> np.ndarray:
-        """Normalize camera frames for DLCLive inference."""
-        arr = np.asarray(frame)
+        """Normalize camera frames for DLCLive inference.
+
+        Always returns an array that does not share memory with ``frame``: frames are queued by
+        reference (see enqueue_frame), so this is where the worker takes its own copy. Conversions
+        below that already allocate a new array are not copied again.
+        """
+        src = np.asarray(frame)
+        arr = src
 
         if arr.ndim == 2:
             # Mono8 / grayscale -> 3-channel
@@ -628,7 +639,10 @@ class DLCLiveProcessor(QObject):
         if arr.dtype != np.uint8:
             arr = np.clip(arr, 0, 255).astype(np.uint8, copy=False)
 
-        return np.ascontiguousarray(arr)
+        arr = np.ascontiguousarray(arr)
+        if np.may_share_memory(arr, src):
+            arr = arr.copy()
+        return arr
 
     def _process_frame(
         self,

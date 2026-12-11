@@ -218,6 +218,56 @@ def test_enqueue_frame_drops_stale_when_queue_is_full(settings_model):
 
 
 @pytest.mark.unit
+def test_enqueue_frame_queues_reference_without_copy(settings_model):
+    """The GUI thread does not pay for a frame copy; the worker copies when it takes the frame."""
+    proc = DLCLiveProcessor()
+    proc.configure(settings_model)
+
+    try:
+        proc._queue = queue.Queue(maxsize=1)
+        proc._worker_thread = _AliveThread()
+        proc._state = WorkerState.RUNNING
+        proc._stop_event.clear()
+
+        frame = np.zeros((32, 32, 3), dtype=np.uint8)
+        proc.enqueue_frame(frame, 1.0)
+
+        queued_frame, _ts, _queued_at = proc._queue.get_nowait()
+        assert queued_frame is frame
+
+    finally:
+        proc._queue = None
+        proc._worker_thread = None
+        proc._state = WorkerState.STOPPED
+        proc._stop_event.clear()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "make_frame",
+    [
+        pytest.param(lambda: np.full((8, 10, 3), 7, dtype=np.uint8), id="bgr-contiguous"),
+        pytest.param(lambda: np.full((8, 10, 4), 7, dtype=np.uint8), id="bgra"),
+        pytest.param(lambda: np.full((8, 10), 7, dtype=np.uint8), id="mono"),
+        pytest.param(lambda: np.full((8, 20, 3), 7, dtype=np.uint8)[:, ::2], id="bgr-strided"),
+        pytest.param(lambda: np.full((8, 10, 3), 7.0, dtype=np.float32), id="bgr-float"),
+    ],
+)
+def test_prepare_input_frame_never_shares_memory_with_source(make_frame):
+    """Frames are queued by reference, so the worker's input must not change when the source does."""
+    src = make_frame()
+    prepared = DLCLiveProcessor._prepare_input_frame(src)
+
+    assert not np.may_share_memory(prepared, src)
+    assert prepared.dtype == np.uint8
+    assert prepared.flags["C_CONTIGUOUS"]
+    assert prepared.shape == (8, 10, 3)
+
+    src[...] = 200
+    assert (prepared == 7).all()
+
+
+@pytest.mark.unit
 def test_error_signal_on_initialization_failure(qtbot, monkeypatch):
     """Simulate DLCLive raising on init."""
 
