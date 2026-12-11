@@ -284,12 +284,10 @@ def test_mono_frames_reach_the_model_as_rgb(qtbot, monkeypatch):
 
     try:
         frame = np.arange(64 * 48, dtype=np.uint8).reshape(64, 48)
-        with qtbot.waitSignal(proc.initialized, timeout=1500):
-            proc.enqueue_frame(frame, timestamp=1.0)
-        proc.enqueue_frame(frame, timestamp=2.0)
-        qtbot.waitUntil(lambda: proc.get_stats().frames_processed >= 2, timeout=3000)
+        proc.enqueue_frame(frame, timestamp=1.0)
+        qtbot.waitUntil(lambda: proc.get_stats().frames_processed >= 1, timeout=3000)
 
-        assert len(seen) >= 2
+        assert len(seen) == 2
         for model_input in seen:
             assert model_input.shape == (32, 24, 3)
             assert model_input.dtype == np.uint8
