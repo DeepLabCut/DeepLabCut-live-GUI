@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import copy
 import logging
-import time
 from threading import Event, Lock
 
 import cv2
@@ -17,7 +16,7 @@ from dlclivegui.config import (
     SINGLE_CAMERA_WORKER_DO_LOG_TIMING,
     CameraSettings,
 )
-from dlclivegui.utils.stats import WorkerTimingStats
+from dlclivegui.utils.stats import RateLimitedLog, WorkerTimingStats
 
 logger = logging.getLogger(__name__)
 
@@ -40,9 +39,15 @@ class SingleCameraWorker(QObject):
         self._max_consecutive_errors = 5
         self._retry_delay = 0.1
         self._trigger_timeout_delay = 0.05
-        self._trigger_wait_log_interval = 2.0
-        self._last_trigger_wait_log = 0.0
-        self._trigger_wait_suppressed_count = 0
+        # In trigger-waiting modes, read timeouts are expected polling misses (~10-20/s per
+        # camera); log them at most every 2 s.
+        self._trigger_wait_log = RateLimitedLog(
+            logger,
+            "[Worker %s] waiting for hardware trigger: %s",
+            summary=" (%d timeouts in the last %.1f s)",
+            level=logging.DEBUG,
+            interval=2.0,
+        )
 
         self._recording_sink = None
         self._recording_enabled = False
@@ -251,31 +256,6 @@ class SingleCameraWorker(QObject):
         return frame
 
     def _log_trigger_wait_throttled(self, exc: BaseException) -> None:
-        """Log hardware-trigger wait timeouts at a controlled rate.
-
-        In trigger-waiting modes, read timeouts are expected polling misses.
-        Without throttling, the log can be flooded at ~10-20 messages/sec/camera.
-        """
-        now = time.monotonic()
-
-        if now - self._last_trigger_wait_log < self._trigger_wait_log_interval:
-            self._trigger_wait_suppressed_count += 1
-            return
-
-        suppressed = self._trigger_wait_suppressed_count
-        self._trigger_wait_suppressed_count = 0
-        self._last_trigger_wait_log = now
-
-        if suppressed:
-            logger.debug(
-                "[Worker %s] waiting for hardware trigger: %s (suppressed %d repeated timeout logs)",
-                self._camera_id,
-                exc,
-                suppressed,
-            )
-        else:
-            logger.debug(
-                "[Worker %s] waiting for hardware trigger: %s",
-                self._camera_id,
-                exc,
-            )
+        """Log a hardware-trigger wait timeout, at most every 2 s (see _trigger_wait_log)."""
+        # str(): keep the message, not the exception, whose traceback holds the read() frames.
+        self._trigger_wait_log.note(self._camera_id, str(exc))

@@ -12,7 +12,7 @@ import numpy as np
 from dlclivegui.config import CameraSettings, RecordingSettings
 from dlclivegui.services.multi_camera_controller import get_camera_id
 from dlclivegui.services.video_recorder import VideoRecorder
-from dlclivegui.utils.stats import RecorderStats
+from dlclivegui.utils.stats import RateLimitedLog, RecorderStats
 from dlclivegui.utils.utils import build_run_dir, sanitize_name
 
 log = logging.getLogger(__name__)
@@ -39,6 +39,13 @@ class RecordingManager:
 
         # Utility for operation on latest recording file context (e.g., for processor hooks)
         self._last_recording_file_context: dict | None = None
+
+        # At most one warning per second while the dispatch queue overflows.
+        self._drop_warning = RateLimitedLog(
+            log,
+            "Recording manager frame queue full; dropping frames, latest for %s. frame_shape=%s dtype=%s",
+            summary=" (%d dropped in the last %.1f s)",
+        )
 
     @property
     def is_active(self) -> bool:
@@ -322,7 +329,10 @@ class RecordingManager:
         return run_dir
 
     def stop_all(self) -> bool:
-        if not self._stop_dispatcher():
+        stopped = self._stop_dispatcher()
+        # write_frame() accepts no more frames past this point, so every drop has been counted.
+        self._drop_warning.flush()
+        if not stopped:
             log.warning("Recording stop is incomplete, frame dispatcher is still draining.")
             return False
 
@@ -414,12 +424,7 @@ class RecordingManager:
             except queue.Full:
                 pass
 
-        log.warning(
-            "Recording manager frame queue full; dropping frame for %s. frame_shape=%s dtype=%s",
-            cam_id,
-            getattr(frame, "shape", None),
-            getattr(frame, "dtype", None),
-        )
+        self._drop_warning.note(cam_id, getattr(frame, "shape", None), getattr(frame, "dtype", None))
 
     def flush(self, timeout: float = 2.0) -> bool:
         """Wait until all currently queued recording frames have been dispatched.
