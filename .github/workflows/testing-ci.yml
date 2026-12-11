@@ -126,3 +126,45 @@ jobs:
         shell: bash -eo pipefail {0}
         run: |
           tox -e ${{ matrix.tox_env }} -q
+
+  harvesters-compat:
+    # Checks the private/undocumented Harvesters behaviour isolated in
+    # dlclivegui/cameras/backends/utils/harvesters_compat.py.
+    name: Harvesters Compatibility • ${{ matrix.label }} • ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    # A new upstream release failing the checks should be visible without blocking unrelated PRs.
+    continue-on-error: ${{ matrix.label == 'latest' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        label: [pinned, latest]
+
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+
+      - name: Install Qt/OpenGL runtime deps (Ubuntu)
+        if: startsWith(matrix.os, 'ubuntu')
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libegl1 \
+            libgl1 \
+            libopengl0 \
+            libxkbcommon-x11-0 \
+            libxcb-cursor0
+
+      - name: Install tox
+        run: |
+          python -m pip install -U pip wheel
+          python -m pip install -U tox tox-gh-actions
+
+      - name: Run Harvesters compatibility tests via tox
+        shell: bash -eo pipefail {0}
+        run: |
+          tox -e harvesters-${{ matrix.label }} -q

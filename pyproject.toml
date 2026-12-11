@@ -120,6 +120,7 @@ markers = [
   "integration: Integration tests for component interaction",
   "functional: Functional tests for end-to-end workflows",
   "dlclive_compat: Package/API compatibility tests against supported dlclive versions",
+  "harvesters_compat: Harvesters/genicam API assumptions of the GenTL compatibility shim",
   "hardware: Tests that require specific hardware, notable camera backends",
   # "slow: Tests that take a long time to run",
   "gui: Tests that require GUI interaction",

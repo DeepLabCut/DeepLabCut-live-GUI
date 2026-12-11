@@ -1000,6 +1000,19 @@ class FakeImageAcquirer:
         self.stop_calls = 0
         self.destroy_calls = 0
         self.fetch_calls: list[float] = []
+        self.try_fetch_calls: list[float] = []
+
+        # Polling support (Harvesters try_fetch + internal event-wait timeout, in ms)
+        self.timeout_period_on_update_event_data_call = 1
+        self.empty_polls_before_frame = 0  # try_fetch returns None this many times per frame
+        self.never_deliver = False  # try_fetch always returns None
+        self._empty_polls_left = 0
+
+        # Buffer timestamps (Harvesters Buffer.timestamp / .timestamp_frequency); off by default
+        self.buffer_timestamps = False
+        self.timestamp_frequency = 1_000_000_000
+        self.timestamp_step = 33_333_333  # ticks per frame
+        self._next_timestamp = 1_000_000_000
 
         # Prepare one default frame
         self._enqueue_default_frame()
@@ -1020,6 +1033,7 @@ class FakeImageAcquirer:
         self.start_calls += 1
         self._started = True
         self._queue.clear()
+        self._empty_polls_left = self.empty_polls_before_frame
 
     def stop(self):
         self.stop_calls += 1
@@ -1036,6 +1050,23 @@ class FakeImageAcquirer:
         if not self._started:
             raise FakeGenTLTimeoutException("fetch called while not started")
 
+        return self._next_buffer()
+
+    def try_fetch(self, *, timeout: float, is_raw: bool = False):
+        self.try_fetch_calls.append(float(timeout))
+
+        if not self._started:
+            raise FakeGenTLTimeoutException("try_fetch called while not started")
+
+        if self.never_deliver:
+            return None
+        if self._empty_polls_left > 0:
+            self._empty_polls_left -= 1
+            return None
+        self._empty_polls_left = self.empty_polls_before_frame
+        return self._next_buffer()
+
+    def _next_buffer(self):
         if self._queue:
             payload = self._queue.pop(0)
         else:
@@ -1058,7 +1089,12 @@ class FakeImageAcquirer:
             )
             payload = _FakePayload(comp)
 
-        return _FakeFetchedBufferCtx(payload)
+        ctx = _FakeFetchedBufferCtx(payload)
+        if self.buffer_timestamps:
+            ctx.timestamp = self._next_timestamp
+            ctx.timestamp_frequency = self.timestamp_frequency
+            self._next_timestamp += self.timestamp_step
+        return ctx
 
 
 class FakeHarvester:

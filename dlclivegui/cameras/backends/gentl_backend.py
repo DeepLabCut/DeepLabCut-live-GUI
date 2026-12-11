@@ -13,9 +13,14 @@ import cv2
 import numpy as np
 
 from ...config import DEBUG_TRIGGER_LOGS, CameraTriggerSettings
+from ...utils.timestamps import FrameTimestampMetadata
 from ..base import CameraBackend, CapturedFrame, SupportLevel, register_backend
 from ..factory import DetectedCamera
 from .utils import gentl_discovery as cti_finder
+from .utils import harvesters_compat
+
+# Harvesters raises genicam's TimeoutException on fetch timeout; it does not derive from TimeoutError.
+from .utils.harvesters_compat import GenTLTimeoutException
 
 LOG = logging.getLogger(__name__)
 
@@ -81,6 +86,34 @@ class GenTLCameraBackend(CameraBackend):
     # handled by repeated polling in SingleCameraWorker.
     _MAX_HARDWARE_TRIGGER_FETCH_TIMEOUT: ClassVar[float] = 1.0
 
+    # genicam's bindings never release the GIL, and Harvesters' fetch() waits in a loop of 1 ms
+    # GenTL calls, so a capture thread blocked in fetch() starves every other Python thread
+    # (GUI, inference, recording).
+    # Polling makes each GenTL event wait return immediately, checks once for a frame, and sleeps
+    # between checks, releasing the GIL while waiting. The checks rely on private or
+    # undocumented Harvesters behaviour, all isolated in utils/harvesters_compat.py and verified
+    # by tests/compat/test_harvesters_compat.py.
+    # Cost: a frame is picked up up to one poll interval after it arrives (half on average), so
+    # software_timestamp carries that delay and jitter. The camera timestamp in
+    # timestamp_metadata does not.
+    # Use 0 / "off" if exact software timestamps matter more than
+    # throughput of the other threads.
+    # Poll interval, set per camera in properties["gentl"]["fetch_poll_interval_ms"]:
+    #   "auto" (default): a tenth of the frame period, clamped to 0.5-2 ms; 1 ms if the frame rate is unknown
+    #   positive number:  fixed interval in ms
+    #   0 or "off":       no polling; use the blocking fetch()
+    _POLL_INTERVAL_MIN_S: ClassVar[float] = 0.0005
+    _POLL_INTERVAL_MAX_S: ClassVar[float] = 0.002
+    _POLL_INTERVAL_FALLBACK_S: ClassVar[float] = 0.001
+
+    # Every GenTL node read holds the GIL; if exposure/gain could not be read at open(), retry
+    # them a few times from read() instead of re-reading all telemetry on every frame.
+    _EXPOSURE_GAIN_RETRIES: ClassVar[int] = 5
+    _EXPOSURE_GAIN_RETRY_INTERVAL_S: ClassVar[float] = 1.0
+
+    # Stop asking for camera timestamps after this many frames without one.
+    _TIMESTAMP_MISSING_LIMIT: ClassVar[int] = 10
+
     def __init__(self, settings):
         super().__init__(settings)
 
@@ -137,6 +170,21 @@ class GenTLCameraBackend(CameraBackend):
         trigger_timeout = self._positive_float(self._trigger_attr(self._trigger, "timeout", None))
         self._trigger_requested_timeout: float | None = trigger_timeout
         self._apply_effective_fetch_timeout()
+
+        self._fetch_poll_interval_s: float | None = self._parse_poll_interval(
+            ns.get("fetch_poll_interval_ms", props.get("fetch_poll_interval_ms", "auto"))
+        )
+        self._fetch_polling_active: bool = False
+        self._poller = None  # harvesters_compat.OneShotPoller / TryFetchPoller while polling
+
+        # Camera (buffer) timestamps; frequency cached after the first frame.
+        self._ts_frequency_hz: float | None = None
+        self._ts_missing_count: int = 0
+        self._ts_unavailable: bool = False
+
+        # Bounded exposure/gain readback from read() when open() could not read them.
+        self._exposure_gain_retries_left: int = self._EXPOSURE_GAIN_RETRIES
+        self._next_exposure_gain_retry: float = 0.0
 
         self._requested_resolution: tuple[int, int] | None = self._get_requested_resolution_or_none()
 
@@ -209,6 +257,7 @@ class GenTLCameraBackend(CameraBackend):
             "stable_identity": SupportLevel.SUPPORTED,
             "hardware_trigger": SupportLevel.BEST_EFFORT,
             "preserve_mono": SupportLevel.SUPPORTED,
+            "hardware_frame_timestamps": SupportLevel.BEST_EFFORT,
         }
 
     def _debug_trigger_nodes(self, node_map, *, context: str = "") -> None:
@@ -543,6 +592,7 @@ class GenTLCameraBackend(CameraBackend):
             )
 
         with type(self)._OPEN_LOCK:
+            self._reset_per_stream_state()
             loaded, failed = self._resolve_and_persist_ctis()
             try:
                 infos = self._acquire_shared_harvester(loaded)
@@ -574,6 +624,7 @@ class GenTLCameraBackend(CameraBackend):
 
                     self._configure_trigger(node_map)
                     self._apply_effective_fetch_timeout()
+                    self._configure_fetch_polling()
                     self._debug_trigger_nodes(node_map, context="after configuration before acquisition")
 
                     actual_trigger = self._trigger_to_dict(self._trigger)
@@ -649,7 +700,11 @@ class GenTLCameraBackend(CameraBackend):
             raise RuntimeError("GenTL image acquirer not initialised")
 
         try:
-            with self._acquirer.fetch(timeout=self._timeout) as buffer:
+            with self._fetch_buffer() as buffer:
+                # Stamp on arrival, before conversion. With polling, this is still up to one poll
+                # interval after the frame became available; the camera timestamp below is not.
+                timestamp = time.time()
+                timestamp_metadata = self._make_timestamp_metadata(buffer)
                 component = buffer.payload.components[0]
                 channels = 3 if self._pixel_format in {"RGB8", "BGR8"} else 1
                 array = np.asarray(component.data)
@@ -664,24 +719,19 @@ class GenTLCameraBackend(CameraBackend):
                         frame = array.reshape(component.height, component.width).copy()
                 except ValueError:
                     frame = array.copy()
-        except HarvesterTimeoutError as exc:
+        except (HarvesterTimeoutError, GenTLTimeoutException, TimeoutError) as exc:
             if self.waits_for_hardware_trigger:
                 raise TimeoutError(str(exc) + " (GenTL timeout; waiting for hardware trigger?)") from exc
             raise TimeoutError(str(exc) + " (GenTL timeout)") from exc
 
         frame = self._convert_frame(frame)
-        timestamp = time.time()
 
         if self._actual_width is None or self._actual_height is None:
             h, w = frame.shape[:2]
             self._actual_width = int(w)
             self._actual_height = int(h)
 
-        if self._actual_exposure is None or self._actual_gain is None:
-            try:
-                self._read_telemetry(self._acquirer.remote_device.node_map)
-            except Exception:
-                pass
+        self._maybe_retry_exposure_gain()
         if self._actual_output_format is None:
             self._actual_output_format = self._output_format_for_frame(frame)
             try:
@@ -707,7 +757,7 @@ class GenTLCameraBackend(CameraBackend):
         return CapturedFrame(
             frame=frame,
             software_timestamp=timestamp,
-            timestamp_metadata=None,
+            timestamp_metadata=timestamp_metadata,
         )
 
     def stop(self) -> None:
@@ -1356,6 +1406,130 @@ class GenTLCameraBackend(CameraBackend):
             # master/off should not block waiting for a hardware trigger
             self._timeout = self._base_timeout
 
+    # ------------------------------------------------------------------
+    # Frame fetching (GIL-friendly polling)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _parse_poll_interval(raw) -> float | None:
+        """Return the poll interval in seconds: None = auto, 0.0 = polling disabled."""
+        if raw is None:
+            return None
+        if isinstance(raw, str):
+            text = raw.strip().lower()
+            if text in {"", "auto"}:
+                return None
+            if text in {"off", "none", "blocking"}:
+                return 0.0
+            raw = text
+        try:
+            value = float(raw)
+        except (TypeError, ValueError):
+            LOG.warning("Invalid GenTL fetch_poll_interval_ms=%r; using auto.", raw)
+            return None
+        return max(0.0, value) / 1000.0
+
+    def _configure_fetch_polling(self) -> None:
+        """Make each GenTL event wait return immediately, so read() can poll and sleep."""
+        self._fetch_polling_active = False
+        self._poller = None
+        if self._fetch_poll_interval_s == 0.0 or self._acquirer is None:
+            return
+        poller = harvesters_compat.make_poller(self._acquirer)
+        if poller is None:
+            return
+        try:
+            harvesters_compat.enable_zero_wait(self._acquirer)
+        except Exception as exc:
+            LOG.warning("GenTL fetch polling unavailable (%s); using blocking fetch().", exc)
+            return
+
+        self._poller = poller
+        self._fetch_polling_active = True
+        try:
+            ns = self._ensure_settings_ns()
+            ns["fetch_polling"] = True
+            ns["fetch_poll_method"] = poller.method
+            ns["fetch_poll_interval_s"] = self._effective_poll_interval_s()
+        except Exception:
+            pass
+
+    def _effective_poll_interval_s(self) -> float:
+        if self._fetch_poll_interval_s:
+            return float(self._fetch_poll_interval_s)
+        # auto: a tenth of the frame period, clamped; keeps pickup delay small relative to the
+        # frame interval while leaving the GIL free almost all the time.
+        fps = self._actual_fps
+        if fps and fps > 0:
+            return min(self._POLL_INTERVAL_MAX_S, max(self._POLL_INTERVAL_MIN_S, 0.1 / float(fps)))
+        return self._POLL_INTERVAL_FALLBACK_S
+
+    def _reset_per_stream_state(self) -> None:
+        self._fetch_polling_active = False
+        self._poller = None
+        self._ts_frequency_hz = None
+        self._ts_missing_count = 0
+        self._ts_unavailable = False
+        self._exposure_gain_retries_left = self._EXPOSURE_GAIN_RETRIES
+        self._next_exposure_gain_retry = 0.0
+
+    def _make_timestamp_metadata(self, buffer) -> FrameTimestampMetadata | None:
+        """Camera timestamp of a fetched buffer (not delayed by polling), or None if unavailable.
+
+        Harvesters' Buffer.timestamp is in ns when the producer supports it, else in producer
+        ticks; Buffer.timestamp_frequency gives the matching tick rate (cached per stream).
+        """
+        if self._ts_unavailable:
+            return None
+        try:
+            ticks = int(buffer.timestamp)
+        except Exception:
+            ticks = 0
+        if ticks <= 0:
+            self._ts_missing_count += 1
+            if self._ts_missing_count >= self._TIMESTAMP_MISSING_LIMIT:
+                self._ts_unavailable = True
+                LOG.debug("GenTL producer provides no buffer timestamps; camera timestamps disabled.")
+            return None
+
+        if self._ts_frequency_hz is None:
+            try:
+                freq = float(buffer.timestamp_frequency)
+            except Exception:
+                freq = 0.0
+            self._ts_frequency_hz = freq if freq > 0 else 0.0
+
+        freq = self._ts_frequency_hz or None
+        seconds = ticks / freq if freq else None
+        return FrameTimestampMetadata(
+            source="harvesters.Buffer.timestamp",
+            backend="gentl",
+            default_reported="seconds" if seconds is not None else "raw_value",
+            seconds=seconds,
+            raw_value=ticks,
+            raw_unit="ticks",
+            tick_frequency_hz=freq,
+            timebase="GenTL device timestamp counter",
+            kind="camera_clock",
+            extra={"fetch_polling": self._fetch_polling_active},
+        )
+
+    def _fetch_buffer(self):
+        """Return a Harvesters buffer (context manager) or raise a fetch timeout."""
+        acquirer = self._acquirer
+        if not self._fetch_polling_active:
+            return acquirer.fetch(timeout=self._timeout)
+
+        deadline = time.perf_counter() + float(self._timeout)
+        interval = self._effective_poll_interval_s()
+        while True:
+            buffer = self._poller.poll()
+            if buffer is not None:
+                return buffer
+            if time.perf_counter() >= deadline:
+                raise TimeoutError(f"No GenTL frame within {self._timeout:.3f} s")
+            time.sleep(interval)
+
     def _configure_pixel_format(self, node_map) -> None:
         try:
             pixel_format_node = getattr(node_map, "PixelFormat", None)
@@ -1803,6 +1977,36 @@ class GenTLCameraBackend(CameraBackend):
 
         LOG.warning("Could not set frame rate to %s FPS", target)
 
+    def _read_exposure_gain(self, node_map) -> None:
+        exposure = self._node_float(node_map, "ExposureTime", "ExposureTimeAbs", "Exposure", allow_zero=True)
+        if exposure is not None:
+            self._actual_exposure = exposure
+
+        gain = self._node_float(node_map, "Gain", "GainRaw", allow_zero=True)
+        if gain is not None:
+            self._actual_gain = gain
+
+    def _maybe_retry_exposure_gain(self) -> None:
+        """Retry exposure/gain readback from read() a bounded number of times, rate-limited."""
+        if self._actual_exposure is not None and self._actual_gain is not None:
+            return
+        if self._exposure_gain_retries_left <= 0:
+            return
+        now = time.perf_counter()
+        if now < self._next_exposure_gain_retry:
+            return
+        self._exposure_gain_retries_left -= 1
+        self._next_exposure_gain_retry = now + self._EXPOSURE_GAIN_RETRY_INTERVAL_S
+        try:
+            self._read_exposure_gain(self._acquirer.remote_device.node_map)
+            ns = self._ensure_settings_ns()
+            if self._actual_exposure is not None:
+                ns["actual_exposure"] = float(self._actual_exposure)
+            if self._actual_gain is not None:
+                ns["actual_gain"] = float(self._actual_gain)
+        except Exception:
+            pass
+
     def _read_telemetry(self, node_map) -> None:
         try:
             self._actual_width = int(node_map.Width.value)
@@ -1831,24 +2035,7 @@ class GenTLCameraBackend(CameraBackend):
         elif requested_fps is not None:
             self._actual_fps = requested_fps
 
-        exposure = self._node_float(
-            node_map,
-            "ExposureTime",
-            "ExposureTimeAbs",
-            "Exposure",
-            allow_zero=True,
-        )
-        if exposure is not None:
-            self._actual_exposure = exposure
-
-        gain = self._node_float(
-            node_map,
-            "Gain",
-            "GainRaw",
-            allow_zero=True,
-        )
-        if gain is not None:
-            self._actual_gain = gain
+        self._read_exposure_gain(node_map)
 
         # Persist useful telemetry into properties["gentl"] for GUI/debugging.
         try:
