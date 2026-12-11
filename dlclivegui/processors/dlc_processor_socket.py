@@ -385,6 +385,12 @@ class BaseProcessorSocket(Processor):
             logger.warning("Processor save skipped: no file or save_path provided.")
             return 0
 
+        if self.save_original and self.original_pose is not None and len(self.original_pose) == 0:
+            # Poses are only stored while recording is on, and a processor may skip frames
+            # (e.g. when no keypoint passes its threshold). Nothing to save then.
+            logger.warning("Processor save skipped: no poses were stored during recording.")
+            return 0
+
         try:
             save_dict = self.get_data()
             save_path = Path(target)

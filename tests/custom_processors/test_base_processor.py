@@ -427,8 +427,8 @@ def test_get_data_includes_dlc_cfg(socket_mod):
 
 def test_save_handles_empty_original_pose(socket_mod, tmp_path):
     """
-    With save_original=True but no process() calls, save() should not raise.
-    The exact return value is implementation-dependent for empty data.
+    With save_original=True and no poses stored, save() skips without writing any file
+    (as before) and without failing.
     """
     BaseProcessorSocket = socket_mod.BaseProcessorSocket
     proc = BaseProcessorSocket(bind=("127.0.0.1", 0), save_original=True)
@@ -438,7 +438,64 @@ def test_save_handles_empty_original_pose(socket_mod, tmp_path):
 
         ret = proc.save(pkl_path)
 
-        assert ret in (1, 0, -1)
+        assert ret == 0
+        assert list(tmp_path.iterdir()) == []
+
+    finally:
+        proc.stop()
+
+
+def test_filter_keypoints_save_without_detections_skips(example_processor_mod, tmp_path):
+    """
+    With no head keypoint above p_cutoff (e.g. no animal in view), the example skips every
+    frame, so nothing is stored. save() must skip instead of failing on the empty buffer.
+    """
+    proc = example_processor_mod.ExampleProcessorSocketFilterKeypoints(bind=("127.0.0.1", 0), save_original=True)
+
+    try:
+        proc.set_dlc_cfg({"metadata": {"bodyparts": _mk_bodyparts(10)}})
+        undetected = _mk_pose(10)
+        undetected[:, 2] = 0.1
+
+        proc._handle_client_message({"cmd": "start_recording"})
+        for i in range(5):
+            proc.process(undetected, frame_time=float(i))
+        proc._handle_client_message({"cmd": "stop_recording"})
+
+        assert proc.save(tmp_path / "nothing_detected.pkl") == 0
+        assert list(tmp_path.iterdir()) == []
+
+    finally:
+        proc.stop()
+
+
+@pytest.mark.parametrize(
+    ("class_name", "n_keypoints"),
+    [
+        ("ExampleProcessorSocketCalculateMousePose", 27),
+        ("ExampleProcessorSocketFilterKeypoints", 10),
+    ],
+)
+def test_gui_recording_without_client_start_saves(example_processor_mod, class_name, n_keypoints, tmp_path):
+    """
+    The GUI notifies the processor around its own recording and then calls save()
+    with no file. If no client sent "start_recording", the processor stored no poses,
+    and save() must skip rather than fail on the empty pose buffer.
+    """
+    processor_class = getattr(example_processor_mod, class_name)
+    proc = processor_class(bind=("127.0.0.1", 0), save_original=True)
+
+    try:
+        proc.set_dlc_cfg({"metadata": {"bodyparts": _mk_bodyparts(n_keypoints)}})
+        context = {"run_dir": tmp_path, "processor_base_path": tmp_path / "session"}
+
+        proc.on_recording_started(context)
+        for i in range(5):
+            proc.process(_mk_pose(n_keypoints), frame_time=float(i))
+        proc.on_recording_stopped(context)
+
+        assert proc.save() == 0
+        assert list(tmp_path.iterdir()) == []
 
     finally:
         proc.stop()
