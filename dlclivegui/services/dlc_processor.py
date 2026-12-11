@@ -49,11 +49,21 @@ class PoseBackends(Enum):
 
 
 class WorkerState(Enum):
-    STOPPED = auto()
-    STARTING = auto()
-    RUNNING = auto()
-    STOPPING = auto()
-    FAULTED = auto()
+    """Lifecycle of the DLCLive worker.
+
+    IDLE -> STARTING -> RUNNING -> STOPPING -> STOPPED -> (activate()) -> IDLE
+    """
+
+    IDLE = auto()  # no worker; the next frame starts one (initial state, and after activate())
+    STARTING = auto()  # worker building DLCLive; frames are ignored
+    RUNNING = auto()  # frames are queued for the worker
+    STOPPING = auto()  # stop requested; frames are ignored
+    STOPPED = auto()  # after reset()/shutdown(); frames are ignored until activate()
+    FAULTED = auto()  # worker failed; frames are ignored until reset()
+
+
+# States in which the processor can be (re)configured: no worker thread exists.
+_CONFIGURABLE_STATES = (WorkerState.IDLE, WorkerState.STOPPED)
 
 
 @dataclass
@@ -167,7 +177,7 @@ class DLCLiveProcessor(QObject):
         # Worker thread and queue
         self._queue: queue.Queue[Any] | None = None
         self._worker_thread: threading.Thread | None = None
-        self._state = WorkerState.STOPPED
+        self._state = WorkerState.IDLE
         self._lifecycle_lock = threading.Lock()
         self._stop_event = threading.Event()
         self._initialized = False
@@ -213,8 +223,10 @@ class DLCLiveProcessor(QObject):
         self, settings: DLCProcessorSettings, processor: Any | None = None, processor_spec: ProcessorSpec | None = None
     ) -> None:
         with self._lifecycle_lock:
-            if self._state != WorkerState.STOPPED:
-                raise RuntimeError("Cannot configure DLCLiveProcessor while it is running. Please stop it first.")
+            if self._state not in _CONFIGURABLE_STATES:
+                raise RuntimeError(
+                    f"Cannot configure DLCLiveProcessor while it is {self._state.name.lower()}. Please stop it first."
+                )
             if processor is not None and processor_spec is not None:
                 raise ValueError(
                     "Cannot provide both a processor instance and a processor_spec. Please provide only one."
@@ -225,7 +237,11 @@ class DLCLiveProcessor(QObject):
             self._processor_built_from_spec = False
 
     def reset(self, reset_processor_plugin: bool = False) -> None:
-        """Stop the worker thread and drop the current DLCLive instance."""
+        """Stop the worker thread and drop the current DLCLive instance.
+
+        Leaves the processor STOPPED (or STOPPING, if the worker does not exit in time): frames
+        enqueued during or after the reset are ignored until activate() is called.
+        """
         had_runtime = (
             self._worker_thread is not None or self._dlc is not None or self._initialized or reset_processor_plugin
         )
@@ -291,6 +307,29 @@ class DLCLiveProcessor(QObject):
         self._dlc = None
         self._initialized = False
 
+    def activate(self) -> bool:
+        """Move from STOPPED to IDLE, so that the next enqueued frame starts the worker.
+
+        Call this when inference is (re)started. reset() and shutdown() end in STOPPED, where
+        frames are ignored, so that a frame arriving while they run, or after they return,
+        cannot start a new worker and build a second DLCLive.
+
+        Returns False if the processor cannot start yet: the previous worker is still
+        stopping (reset() timed out), or a worker is running or faulted (call reset() first).
+        """
+        with self._lifecycle_lock:
+            if self._state == WorkerState.STOPPED:
+                self._state = WorkerState.IDLE
+            state = self._state
+        if state != WorkerState.IDLE:
+            logger.warning("Cannot activate DLCLiveProcessor in state %s", state.name)
+            return False
+        return True
+
+    def _can_accept_frame_locked(self) -> bool:
+        # lifecycle_lock must already be held
+        return self._state in (WorkerState.IDLE, WorkerState.RUNNING) and not self._stop_event.is_set()
+
     def enqueue_frame(self, frame: np.ndarray, timestamp: float) -> None:
         """Queue a frame for inference; never block the caller.
 
@@ -301,10 +340,7 @@ class DLCLiveProcessor(QObject):
         """
         # Keep lifecycle lock held only for quick state checks and snapshots.
         with self._lifecycle_lock:
-            if (
-                self._state in (WorkerState.STOPPING, WorkerState.FAULTED, WorkerState.STARTING)
-                or self._stop_event.is_set()
-            ):
+            if not self._can_accept_frame_locked():
                 return
             t = self._worker_thread
             q = self._queue
@@ -316,10 +352,7 @@ class DLCLiveProcessor(QObject):
             # Re-acquire the lifecycle lock to safely (re)start the worker if needed.
             with self._lifecycle_lock:
                 # Re-check state in case it changed since the snapshot.
-                if (
-                    self._state in (WorkerState.STOPPING, WorkerState.FAULTED, WorkerState.STARTING)
-                    or self._stop_event.is_set()
-                ):
+                if not self._can_accept_frame_locked():
                     return
                 t = self._worker_thread
                 if t is None or not t.is_alive():
@@ -962,8 +995,11 @@ class DLCService:
 
     def configure(self, settings: DLCProcessorSettings, scanned_processors: dict, selected_key) -> bool:
         with self._proc._lifecycle_lock:
-            if self._proc._state != WorkerState.STOPPED:
-                raise RuntimeError("Cannot configure DLCLiveProcessor while it is running. Please stop it first.")
+            if self._proc._state not in _CONFIGURABLE_STATES:
+                raise RuntimeError(
+                    f"Cannot configure DLCLiveProcessor while it is {self._proc._state.name.lower()}."
+                    " Please stop it first."
+                )
 
         processor = None
         processor_spec = None

@@ -267,6 +267,133 @@ def test_prepare_input_frame_never_shares_memory_with_source(make_frame):
     assert (prepared == 7).all()
 
 
+@pytest.fixture
+def counting_dlclive(monkeypatch):
+    """FakeDLCLive that records every instance built, to detect a second DLCLive."""
+    from dlclivegui.services import dlc_processor
+    from tests.conftest import FakeDLCLive
+
+    built = []
+
+    class CountingDLCLive(FakeDLCLive):
+        def __init__(self, **opts):
+            super().__init__(**opts)
+            built.append(self)
+
+    monkeypatch.setattr(dlc_processor, "DLCLive", CountingDLCLive)
+    return built
+
+
+def _start_and_wait_initialized(qtbot, proc):
+    with qtbot.waitSignal(proc.initialized, timeout=1500):
+        proc.enqueue_frame(np.zeros((16, 16, 3), dtype=np.uint8), timestamp=1.0)
+
+
+@pytest.mark.unit
+def test_enqueue_after_reset_does_not_start_worker(qtbot, counting_dlclive, settings_model):
+    proc = DLCLiveProcessor()
+    proc.configure(settings_model)
+    try:
+        _start_and_wait_initialized(qtbot, proc)
+        proc.reset()
+
+        proc.enqueue_frame(np.zeros((16, 16, 3), dtype=np.uint8), timestamp=2.0)
+
+        assert proc._worker_thread is None
+        assert len(counting_dlclive) == 1
+    finally:
+        proc.reset()
+
+
+@pytest.mark.unit
+def test_enqueue_during_reset_does_not_start_worker(qtbot, counting_dlclive, settings_model):
+    """A frame arriving while reset() stops the processor plugin must not start a new worker.
+
+    The worker is already joined at that point and the state is STOPPED, which is what keeps
+    enqueue_frame from building a second DLCLive.
+    """
+    proc = DLCLiveProcessor()
+    enqueued_during_stop = []
+
+    class PluginEnqueuingOnStop:
+        def process(self, pose, **kwargs):
+            return pose
+
+        def stop(self):
+            proc.enqueue_frame(np.zeros((16, 16, 3), dtype=np.uint8), timestamp=2.0)
+            enqueued_during_stop.append(proc._worker_thread)
+
+    proc.configure(settings_model, processor=PluginEnqueuingOnStop())
+    try:
+        _start_and_wait_initialized(qtbot, proc)
+        proc.reset(reset_processor_plugin=True)
+
+        assert enqueued_during_stop == [None]
+        assert proc._worker_thread is None
+        assert len(counting_dlclive) == 1
+    finally:
+        proc.reset()
+
+
+@pytest.mark.unit
+def test_enqueue_after_shutdown_does_not_start_worker(qtbot, counting_dlclive, settings_model):
+    proc = DLCLiveProcessor()
+    proc.configure(settings_model)
+    _start_and_wait_initialized(qtbot, proc)
+    proc.shutdown()
+
+    proc.enqueue_frame(np.zeros((16, 16, 3), dtype=np.uint8), timestamp=2.0)
+
+    assert proc._worker_thread is None
+    assert len(counting_dlclive) == 1
+
+
+@pytest.mark.unit
+def test_activate_after_reset_restarts_worker(qtbot, counting_dlclive, settings_model):
+    proc = DLCLiveProcessor()
+    proc.configure(settings_model)
+    try:
+        _start_and_wait_initialized(qtbot, proc)
+        proc.reset()
+        assert proc._state == WorkerState.STOPPED
+
+        assert proc.activate() is True
+        assert proc._state == WorkerState.IDLE
+
+        _start_and_wait_initialized(qtbot, proc)
+
+        assert len(counting_dlclive) == 2
+    finally:
+        proc.reset()
+
+
+@pytest.mark.unit
+def test_new_processor_is_idle_and_reset_stops_it(settings_model):
+    proc = DLCLiveProcessor()
+    assert proc._state == WorkerState.IDLE
+
+    proc.reset()
+    assert proc._state == WorkerState.STOPPED
+
+    proc.configure(settings_model)  # STOPPED is configurable, as is IDLE
+    assert proc.activate() is True
+    assert proc._state == WorkerState.IDLE
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "state", [WorkerState.STOPPING, WorkerState.STARTING, WorkerState.RUNNING, WorkerState.FAULTED]
+)
+def test_activate_refuses_while_a_worker_exists(state):
+    """E.g. reset() timed out and the old worker is still being reaped: starting now would run
+    two workers, so activate() reports failure and leaves the state alone."""
+    proc = DLCLiveProcessor()
+    proc._state = state
+
+    assert proc.activate() is False
+    assert proc._state == state
+
+
 @pytest.mark.unit
 def test_error_signal_on_initialization_failure(qtbot, monkeypatch):
     """Simulate DLCLive raising on init."""

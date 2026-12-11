@@ -2462,6 +2462,10 @@ class DLCLiveMainWindow(QMainWindow):
             self._update_inference_buttons()
             return
         self._dlc.reset()
+        if not self._dlc.activate():
+            self._show_error("The previous pose inference is still stopping. Try again in a few seconds.")
+            self._update_inference_buttons()
+            return
         self._last_pose = None
         self._dlc_active = True
         self._dlc_initialized = False
