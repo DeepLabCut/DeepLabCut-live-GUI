@@ -427,8 +427,8 @@ def test_get_data_includes_dlc_cfg(socket_mod):
 
 def test_save_handles_empty_original_pose(socket_mod, tmp_path):
     """
-    With save_original=True but no process() calls, save() should not raise.
-    The exact return value is implementation-dependent for empty data.
+    With save_original=True and nothing recorded, save() still writes the pickle
+    and skips the HDF5 file instead of failing.
     """
     BaseProcessorSocket = socket_mod.BaseProcessorSocket
     proc = BaseProcessorSocket(bind=("127.0.0.1", 0), save_original=True)
@@ -438,7 +438,45 @@ def test_save_handles_empty_original_pose(socket_mod, tmp_path):
 
         ret = proc.save(pkl_path)
 
-        assert ret in (1, 0, -1)
+        assert ret == 1
+        assert pkl_path.exists()
+        assert not (tmp_path / "unit_test_empty_original_DLC.hdf5").exists()
+
+    finally:
+        proc.stop()
+
+
+@pytest.mark.parametrize(
+    ("class_name", "n_keypoints"),
+    [
+        ("ExampleProcessorSocketCalculateMousePose", 27),
+        ("ExampleProcessorSocketFilterKeypoints", 10),
+    ],
+)
+def test_gui_recording_without_client_start_saves(example_processor_mod, class_name, n_keypoints, tmp_path):
+    """
+    The GUI notifies the processor around its own recording and then calls save()
+    with no file. If no client sent "start_recording", the processor recorded no
+    poses, and save() must still succeed rather than fail on the empty pose buffer.
+    """
+    processor_class = getattr(example_processor_mod, class_name)
+    proc = processor_class(bind=("127.0.0.1", 0), save_original=True)
+
+    try:
+        proc.set_dlc_cfg({"metadata": {"bodyparts": _mk_bodyparts(n_keypoints)}})
+        context = {"run_dir": tmp_path, "processor_base_path": tmp_path / "session"}
+
+        proc.on_recording_started(context)
+        for i in range(5):
+            proc.process(_mk_pose(n_keypoints), frame_time=float(i))
+        proc.on_recording_stopped(context)
+
+        assert proc.save() == 1
+
+        with (tmp_path / "session").open("rb") as f:
+            payload = pickle.load(f)
+        assert len(payload["frame_time"]) == 0
+        assert not (tmp_path / "session_DLC.hdf5").exists()
 
     finally:
         proc.stop()
