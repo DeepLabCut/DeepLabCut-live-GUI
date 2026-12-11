@@ -17,10 +17,11 @@ Assumptions (verified with Harvesters 1.4.3, genicam 1.5.1):
 3. Harvesters raises ``genicam.gentl.TimeoutException`` on fetch timeouts; it does not derive
    from ``TimeoutError``.
 
-Why one-shot polling instead of ``try_fetch()``: ``try_fetch()`` measures its timeout with
-``time.time()``, which on Windows only advances every 1-15.6 ms. Each empty ``try_fetch()``
-therefore spins, holding the GIL, until the wall clock ticks. genicam's bindings never
-release the GIL, so that spin starves every other Python thread.
+``try_fetch()`` measures timeout with ``time.time()``.
+Each empty ``try_fetch()`` holds the GIL until the wall clock ticks.
+genicam's bindings never release the GIL, so it starves every other Python thread.
+Note that moving all camera backend reads into a subprocess could be the cleaner long-term solution,
+but it would require a larger refactor and careful testing with every backend.
 """
 
 from __future__ import annotations
@@ -63,7 +64,7 @@ class TryFetchPoller:
 
 
 class OneShotPoller:
-    """One non-blocking check for a complete buffer per ``poll()`` (assumption 2)."""
+    """One non-blocking check for a complete buffer per ``poll()``."""
 
     method = "one_shot"
 
