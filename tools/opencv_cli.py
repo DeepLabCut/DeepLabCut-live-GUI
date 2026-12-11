@@ -1,6 +1,6 @@
 """OpenCV command-line camera discovery utility. For development/testing."""
 
-# dlclivegui/cameras/backends/utils/opencv_cli.py
+# tools/opencv_cli.py
 from __future__ import annotations
 
 import argparse
