@@ -271,6 +271,7 @@ class _VerticalOnlyScrollArea(QScrollArea):
         self.setSizePolicy(QSizePolicy.Policy.MinimumExpanding, QSizePolicy.Policy.Expanding)
         content_widget.setSizePolicy(QSizePolicy.Policy.MinimumExpanding, QSizePolicy.Policy.Preferred)
 
+        self._last_size_hint: QSize | None = None
         self.update_width_constraints()
 
     def _scrollbar_extent(self) -> int:
@@ -322,14 +323,21 @@ class _VerticalOnlyScrollArea(QScrollArea):
         # the content still has enough viewport width and is not horizontally clipped.
         min_scroll_width = natural_width + self._scrollbar_extent() + self._frame_width_total()
 
+        changed = False
         if self._content_widget.minimumWidth() != natural_width:
             self._content_widget.setMinimumWidth(natural_width)
+            changed = True
 
         if self.minimumWidth() != min_scroll_width:
             self.setMinimumWidth(min_scroll_width)
+            changed = True
 
-        self._content_widget.updateGeometry()
-        self.updateGeometry()
+        # Idempotent update, otherwise updateGeometry() triggers continuous relayouts.
+        size_hint = self.sizeHint()
+        if changed or size_hint != self._last_size_hint:
+            self._last_size_hint = size_hint
+            self._content_widget.updateGeometry()
+            self.updateGeometry()
 
     def event(self, event) -> bool:
         result = super().event(event)

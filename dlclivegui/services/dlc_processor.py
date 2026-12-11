@@ -614,12 +614,15 @@ class DLCLiveProcessor(QObject):
 
     @staticmethod
     def _prepare_input_frame(frame: np.ndarray) -> np.ndarray:
-        """Normalize camera frames for DLCLive inference."""
+        """Normalize camera frames for DLCLive inference.
+
+        Mono (2-D) frames are passed on as they are: DLCLive converts them to RGB with OpenCV
+        after cropping and resizing, which is much cheaper than expanding them here.
+        """
         arr = np.asarray(frame)
 
         if arr.ndim == 2:
-            # Mono8 / grayscale -> 3-channel
-            arr = np.repeat(arr[:, :, None], 3, axis=2)
+            pass
         elif arr.ndim == 3 and arr.shape[2] == 4:
             arr = arr[:, :, :3]
         elif arr.ndim != 3 or arr.shape[2] != 3:

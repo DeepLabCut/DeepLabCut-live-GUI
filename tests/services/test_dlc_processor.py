@@ -246,6 +246,57 @@ def test_custom_processor_receives_every_pose_in_frame_coordinates(qtbot, monkey
         proc.reset()
 
 
+@pytest.mark.unit
+def test_mono_frames_reach_the_model_as_rgb(qtbot, monkeypatch):
+    """Mono frames are handed to DLCLive as 2-D, and DLCLive's own conversion gives the model RGB."""
+    from dlclive import DLCLive
+
+    from dlclivegui.services import dlc_processor as dlc_processor_module
+
+    seen = []
+
+    class FakeRunner:
+        def init_inference(self, frame):
+            seen.append(frame)
+            return np.array([[10.0, 20.0, 0.9]])
+
+        def get_pose(self, frame):
+            seen.append(frame)
+            return np.array([[10.0, 20.0, 0.9]])
+
+    class RealPreprocessDLCLive(DLCLive):
+        """DLCLive with only the model runner faked."""
+
+        def __init__(self, **options):
+            self.runner = FakeRunner()
+            self.processor = None
+            self.resize = options["resize"]
+            self.cropping = None
+            self.dynamic = (False, 0.5, 10)
+            self.dynamic_cropping = None
+            self.display = None
+            self.convert2rgb = True
+            self.pose = None
+
+    monkeypatch.setattr(dlc_processor_module, "DLCLive", RealPreprocessDLCLive)
+    proc = DLCLiveProcessor()
+    proc.configure(DLCProcessorSettings(model_path="dummy.pt", resize=0.5))
+
+    try:
+        frame = np.arange(64 * 48, dtype=np.uint8).reshape(64, 48)
+        proc.enqueue_frame(frame, timestamp=1.0)
+        qtbot.waitUntil(lambda: proc.get_stats().frames_processed >= 1, timeout=3000)
+
+        assert len(seen) == 2
+        for model_input in seen:
+            assert model_input.shape == (32, 24, 3)
+            assert model_input.dtype == np.uint8
+            np.testing.assert_array_equal(model_input[..., 0], model_input[..., 1])
+            np.testing.assert_array_equal(model_input[..., 0], model_input[..., 2])
+    finally:
+        proc.reset()
+
+
 def test_enqueue_frame_drops_stale_when_queue_is_full(settings_model):
     proc = DLCLiveProcessor()
     proc.configure(settings_model)
