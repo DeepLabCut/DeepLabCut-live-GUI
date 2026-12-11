@@ -212,6 +212,7 @@ class DLCLiveMainWindow(QMainWindow):
 
         # Display timer - decoupled from frame capture for performance
         self._display_timer = QTimer(self)
+        self._display_timer.setTimerType(Qt.TimerType.PreciseTimer)
         self._display_timer.setInterval(1000 / GUI_MAX_DISPLAY_FPS)  # in ms, ~30 fps display rate
         self._display_timer.timeout.connect(self._update_display_from_pending)
         self._display_timer.start()
