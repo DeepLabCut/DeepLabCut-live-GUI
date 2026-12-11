@@ -266,3 +266,125 @@ def test_format_recorder_stats_exact_with_buffer_capacity():
         "backlog 2 | "
         "dropped 2"
     )
+
+
+# -----------------------------
+# RateLimitedLog
+# -----------------------------
+
+
+class _FakeClock:
+    def __init__(self):
+        self.now = 100.0
+
+    def __call__(self):
+        return self.now
+
+
+def _drop_warning(caplog):
+    import logging
+
+    from dlclivegui.utils.stats import RateLimitedLog
+
+    logger = logging.getLogger("test.drop_warning")
+    caplog.set_level(logging.WARNING, logger=logger.name)
+    clock = _FakeClock()
+    return (
+        RateLimitedLog(
+            logger, "queue full for %s", summary=" (%d dropped in the last %.1f s)", interval=1.0, clock=clock
+        ),
+        clock,
+    )
+
+
+def _messages(caplog):
+    return [rec.getMessage() for rec in caplog.records]
+
+
+def test_drop_warning_logs_first_drop_at_once(caplog):
+    warn, _clock = _drop_warning(caplog)
+
+    warn.note("cam0")
+
+    assert _messages(caplog) == ["queue full for cam0"]
+
+
+def test_drop_warning_summarises_burst_once_per_interval(caplog):
+    warn, clock = _drop_warning(caplog)
+
+    warn.note("cam0")  # logged at once
+    for _ in range(199):  # 200 fps for one second: counted only
+        clock.now += 0.005
+        warn.note("cam0")
+    assert len(caplog.records) == 1
+
+    clock.now = 101.0  # 1.0 s after the first warning
+    warn.note("cam1")
+
+    assert _messages(caplog) == [
+        "queue full for cam0",
+        "queue full for cam1 (200 dropped in the last 1.0 s)",
+    ]
+
+
+def test_drop_warning_flush_reports_remaining_count(caplog):
+    warn, clock = _drop_warning(caplog)
+
+    warn.note("cam0")
+    clock.now += 0.2
+    warn.note("cam0")
+    clock.now += 0.2
+    warn.note("cam0")
+    warn.flush()
+
+    assert _messages(caplog) == [
+        "queue full for cam0",
+        "queue full for cam0 (2 dropped in the last 0.4 s)",
+    ]
+
+
+def test_drop_warning_flush_without_drops_logs_nothing_and_restarts(caplog):
+    warn, clock = _drop_warning(caplog)
+
+    warn.note("cam0")
+    warn.flush()  # nothing counted since the warning
+    assert len(caplog.records) == 1
+
+    clock.now += 0.1  # well within the interval, but a new recording: logged at once
+    warn.note("cam0")
+
+    assert _messages(caplog) == ["queue full for cam0", "queue full for cam0"]
+
+
+def test_rate_limited_log_uses_level_and_default_summary(caplog):
+    import logging
+
+    from dlclivegui.utils.stats import RateLimitedLog
+
+    logger = logging.getLogger("test.rate_limited_debug")
+    caplog.set_level(logging.DEBUG, logger=logger.name)
+    clock = _FakeClock()
+    log = RateLimitedLog(logger, "waiting on %s", level=logging.DEBUG, interval=2.0, clock=clock)
+
+    log.note("cam0")
+    clock.now += 1.0
+    log.note("cam0")  # within 2 s: counted
+    clock.now += 1.0
+    log.note("cam0")
+
+    assert [rec.levelno for rec in caplog.records] == [logging.DEBUG, logging.DEBUG]
+    assert _messages(caplog) == ["waiting on cam0", "waiting on cam0 (2 times in the last 2.0 s)"]
+
+
+def test_rate_limited_log_skips_formatting_when_level_disabled(caplog):
+    import logging
+
+    from dlclivegui.utils.stats import RateLimitedLog
+
+    logger = logging.getLogger("test.rate_limited_disabled")
+    caplog.set_level(logging.INFO, logger=logger.name)
+    log = RateLimitedLog(logger, "waiting on %s", level=logging.DEBUG, clock=_FakeClock())
+
+    log.note("cam0")
+
+    assert caplog.records == []

@@ -212,6 +212,7 @@ class DLCLiveMainWindow(QMainWindow):
 
         # Display timer - decoupled from frame capture for performance
         self._display_timer = QTimer(self)
+        self._display_timer.setTimerType(Qt.TimerType.PreciseTimer)
         self._display_timer.setInterval(1000 / GUI_MAX_DISPLAY_FPS)  # in ms, ~30 fps display rate
         self._display_timer.timeout.connect(self._update_display_from_pending)
         self._display_timer.start()
@@ -2462,6 +2463,10 @@ class DLCLiveMainWindow(QMainWindow):
             self._update_inference_buttons()
             return
         self._dlc.reset()
+        if not self._dlc.activate():
+            self._show_error("The previous pose inference is still stopping. Try again in a few seconds.")
+            self._update_inference_buttons()
+            return
         self._last_pose = None
         self._dlc_active = True
         self._dlc_initialized = False

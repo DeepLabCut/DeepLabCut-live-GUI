@@ -15,7 +15,7 @@ from typing import Any
 import numpy as np
 
 from dlclivegui.config import DEFAULT_RECORDING_FPS, REC_DO_LOG_TIMING
-from dlclivegui.utils.stats import RecorderStats, WorkerTimingStats
+from dlclivegui.utils.stats import RateLimitedLog, RecorderStats, WorkerTimingStats
 from dlclivegui.utils.writegear_options import WriteGearOptionOverrides, WriteGearOptions, normalize_writegear_options
 
 try:
@@ -155,6 +155,12 @@ class VideoRecorder:
             f"RecorderWriter[{self._output.name}]", logger=logger, log_interval=1.0, enabled=REC_DO_LOG_TIMING
         )
         self._logged_first_frame = False
+        # At most one warning per second while the queue overflows.
+        self._drop_warning = RateLimitedLog(
+            logger,
+            "Video recorder %s queue full; dropping frames. queue=%d buffer=%d",
+            summary=" (%d dropped in the last %.1f s)",
+        )
 
     @property
     def is_running(self) -> bool:
@@ -332,12 +338,7 @@ class VideoRecorder:
         except queue.Full:
             with self._stats_lock:
                 self._dropped_frames += 1
-            queue_size = q.qsize()
-            logger.warning(
-                "Video recorder queue full; dropping frame. queue=%d buffer=%d",
-                queue_size,
-                self._buffer_size,
-            )
+            self._drop_warning.note(self._output.name, q.qsize(), self._buffer_size)
             self._process_timing.note_error()
             self._process_timing.maybe_log()
             return False
@@ -369,6 +370,8 @@ class VideoRecorder:
             self._stop_event.set()
             q = self._queue
             t = self._writer_thread
+
+        self._drop_warning.flush()
 
         if q is not None:
             try:

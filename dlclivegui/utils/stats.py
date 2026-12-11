@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -136,6 +137,77 @@ class WorkerTimingStats:
         self._errors = 0
         self._totals.clear()
         self._counts.clear()
+
+
+class RateLimitedLog:
+    """Log a repeating event at most once per interval, with how often it happened.
+
+    The first event is logged at once. Events within the next ``interval`` seconds are only
+    counted; the next event after that logs the count since the previous message. Call
+    flush() when the producer stops, so that events at the very end are reported too.
+
+    ``message`` is a %-format string for the details of the latest event (its ``args`` in
+    note()). ``summary`` is appended when events were counted; it takes the count and the time
+    span in seconds. Safe to call from several threads.
+    """
+
+    def __init__(
+        self,
+        logger: logging.Logger,
+        message: str,
+        *,
+        summary: str = " (%d times in the last %.1f s)",
+        level: int = logging.WARNING,
+        interval: float = 1.0,
+        clock=time.monotonic,
+    ):
+        self._logger = logger
+        self._message = message
+        self._summary = summary
+        self._level = level
+        self._interval = float(interval)
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._count = 0
+        self._window_start: float | None = None
+        self._last_args: tuple = ()
+
+    def note(self, *args) -> None:
+        """Count one event; ``args`` fill ``message`` if a message is logged now."""
+        now = self._clock()
+        with self._lock:
+            self._count += 1
+            self._last_args = args
+            if self._window_start is not None and now - self._window_start < self._interval:
+                return
+            count, span = self._take_locked(now)
+        self._log(count, span, args)
+
+    def flush(self) -> None:
+        """Log events counted since the last message, if any, and start over: the next event
+        (e.g. in the next recording) is logged at once again."""
+        now = self._clock()
+        with self._lock:
+            count, span = self._take_locked(now) if self._count else (0, 0.0)
+            args = self._last_args
+            self._window_start = None
+        if count:
+            self._log(count, span, args)
+
+    def _take_locked(self, now: float) -> tuple[int, float]:
+        count = self._count
+        span = 0.0 if self._window_start is None else now - self._window_start
+        self._count = 0
+        self._window_start = now
+        return count, span
+
+    def _log(self, count: int, span: float, args: tuple) -> None:
+        if not self._logger.isEnabledFor(self._level):
+            return
+        if span > 0.0:
+            self._logger.log(self._level, self._message + self._summary, *args, count, span)
+        else:
+            self._logger.log(self._level, self._message, *args)
 
 
 def format_recorder_stats(stats: RecorderStats) -> str:

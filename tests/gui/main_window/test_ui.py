@@ -51,3 +51,11 @@ class TestCameraLabels:
 
     def test_label_for_cam_id_unknown(self, window):
         assert "Unknown camera" in window._label_for_cam_id("missing:id")
+
+
+@pytest.mark.gui
+def test_display_timer_is_precise(window):
+    """CoarseTimer drifts to ~21 ticks/s on Windows under load; the display needs ~30 Hz."""
+    from PySide6.QtCore import Qt
+
+    assert window._display_timer.timerType() == Qt.TimerType.PreciseTimer

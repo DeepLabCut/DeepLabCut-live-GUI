@@ -50,7 +50,7 @@ class BaslerCameraBackend(CameraBackend):
         )
         self._camera_pixel_format: str | None = None
         self._logged_first_frame: bool = False
-        self._debug_last_acquis_stats_log: float = 0.0
+        self._debug_last_acquisition_stats_log: float = 0.0
 
         # Optional fast-start hint for probe workers
         # (may skip StartGrabbing and converter setup for faster capability probing; not suitable for normal capture)
