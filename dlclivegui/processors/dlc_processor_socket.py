@@ -385,6 +385,12 @@ class BaseProcessorSocket(Processor):
             logger.warning("Processor save skipped: no file or save_path provided.")
             return 0
 
+        if self.save_original and self.original_pose is not None and len(self.original_pose) == 0:
+            # Poses are only stored while recording is on, and a processor may skip frames
+            # (e.g. when no keypoint passes its threshold). Nothing to save then.
+            logger.warning("Processor save skipped: no poses were stored during recording.")
+            return 0
+
         try:
             save_dict = self.get_data()
             save_path = Path(target)
@@ -460,14 +466,6 @@ class BaseProcessorSocket(Processor):
         filepath2save: Path,
     ):
         filepath2save = filepath2save.parent / (filepath2save.stem + "_DLC.hdf5")
-        if len(original_pose) == 0:
-            # Poses are only buffered while recording, which a client starts with
-            # "start_recording". The GUI also saves when its own recording stops.
-            logger.warning(
-                "No poses were recorded by the processor (no 'start_recording' received); skipping %s",
-                filepath2save,
-            )
-            return
         if isinstance(self.dlc_cfg, dict):
             bodyparts = self.dlc_cfg.get("metadata", {}).get("bodyparts", [])
         else:

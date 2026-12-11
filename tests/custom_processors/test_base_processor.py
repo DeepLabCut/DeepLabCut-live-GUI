@@ -427,8 +427,8 @@ def test_get_data_includes_dlc_cfg(socket_mod):
 
 def test_save_handles_empty_original_pose(socket_mod, tmp_path):
     """
-    With save_original=True and nothing recorded, save() still writes the pickle
-    and skips the HDF5 file instead of failing.
+    With save_original=True and no poses stored, save() skips without writing any file
+    (as before) and without failing.
     """
     BaseProcessorSocket = socket_mod.BaseProcessorSocket
     proc = BaseProcessorSocket(bind=("127.0.0.1", 0), save_original=True)
@@ -438,9 +438,32 @@ def test_save_handles_empty_original_pose(socket_mod, tmp_path):
 
         ret = proc.save(pkl_path)
 
-        assert ret == 1
-        assert pkl_path.exists()
-        assert not (tmp_path / "unit_test_empty_original_DLC.hdf5").exists()
+        assert ret == 0
+        assert list(tmp_path.iterdir()) == []
+
+    finally:
+        proc.stop()
+
+
+def test_filter_keypoints_save_without_detections_skips(example_processor_mod, tmp_path):
+    """
+    With no head keypoint above p_cutoff (e.g. no animal in view), the example skips every
+    frame, so nothing is stored. save() must skip instead of failing on the empty buffer.
+    """
+    proc = example_processor_mod.ExampleProcessorSocketFilterKeypoints(bind=("127.0.0.1", 0), save_original=True)
+
+    try:
+        proc.set_dlc_cfg({"metadata": {"bodyparts": _mk_bodyparts(10)}})
+        undetected = _mk_pose(10)
+        undetected[:, 2] = 0.1
+
+        proc._handle_client_message({"cmd": "start_recording"})
+        for i in range(5):
+            proc.process(undetected, frame_time=float(i))
+        proc._handle_client_message({"cmd": "stop_recording"})
+
+        assert proc.save(tmp_path / "nothing_detected.pkl") == 0
+        assert list(tmp_path.iterdir()) == []
 
     finally:
         proc.stop()
@@ -456,8 +479,8 @@ def test_save_handles_empty_original_pose(socket_mod, tmp_path):
 def test_gui_recording_without_client_start_saves(example_processor_mod, class_name, n_keypoints, tmp_path):
     """
     The GUI notifies the processor around its own recording and then calls save()
-    with no file. If no client sent "start_recording", the processor recorded no
-    poses, and save() must still succeed rather than fail on the empty pose buffer.
+    with no file. If no client sent "start_recording", the processor stored no poses,
+    and save() must skip rather than fail on the empty pose buffer.
     """
     processor_class = getattr(example_processor_mod, class_name)
     proc = processor_class(bind=("127.0.0.1", 0), save_original=True)
@@ -471,12 +494,8 @@ def test_gui_recording_without_client_start_saves(example_processor_mod, class_n
             proc.process(_mk_pose(n_keypoints), frame_time=float(i))
         proc.on_recording_stopped(context)
 
-        assert proc.save() == 1
-
-        with (tmp_path / "session").open("rb") as f:
-            payload = pickle.load(f)
-        assert len(payload["frame_time"]) == 0
-        assert not (tmp_path / "session_DLC.hdf5").exists()
+        assert proc.save() == 0
+        assert list(tmp_path.iterdir()) == []
 
     finally:
         proc.stop()
