@@ -219,14 +219,14 @@ def _normalize_path(p: str, *, casefold_windows: bool = False) -> str:
 def _iter_cti_files_in_dir(directory: str, recursive: bool = False) -> Iterable[str]:
     """
     Yield *.cti files in directory. Non-recursive by default (faster, safer).
+
+    Shallowest first, then by name.
     """
     d = Path(directory)
     if not d.is_dir():
         return
-    if recursive:
-        yield from (str(p) for p in d.rglob("*.cti"))
-    else:
-        yield from (str(p) for p in d.glob("*.cti"))
+    found = d.rglob("*.cti") if recursive else d.glob("*.cti")
+    yield from (str(p) for p in sorted(found, key=lambda p: (len(p.parts), p)))
 
 
 def _split_env_paths(raw: str) -> list[str]:
